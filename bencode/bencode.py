@@ -11,11 +11,21 @@ def _decode_numeric_form(data: bytes, position=0):
         is_negative = True
         position += 1
 
+    digits_start = position
     while position < len(data) and _read_byte(data, position).isdigit():
         value = value * 10 + int(_read_byte(data, position))
         position += 1
 
+    digits_len = position - digits_start
+    if digits_len == 0:
+        raise BencodeException("Expected numeric digits in bencode data.")
+
+    if digits_len > 1 and _read_byte(data, digits_start) == '0':
+        raise BencodeException("Leading zeros are not allowed in bencode integers.")
+
     if is_negative:
+        if value == 0:
+            raise BencodeException("Negative zero is not allowed in bencode integers.")
         value *= -1
 
     return value, position - beginning
@@ -35,7 +45,7 @@ def decode_integer(data: bytes, position=0):
     if len(data) == 0:
         raise BencodeException("Decoding empty integer is undefined behaviour.")
 
-    if position > len(data):
+    if position >= len(data):
         raise BencodeException("Decoding pos word has no meaning.")
 
     if _read_byte(data, position) != 'i':
@@ -48,8 +58,8 @@ def decode_integer(data: bytes, position=0):
     integer, parsed_size = _decode_numeric_form(data, position)
     position += parsed_size
 
-    if _read_byte(data, position) != 'e':
-        raise BencodeException(f"Couldn't find the end terminator in the string")
+    if position >= len(data) or _read_byte(data, position) != 'e':
+        raise BencodeException("Couldn't find the end terminator in the string")
 
     position += 1  # consume the end "e"
 
@@ -78,13 +88,16 @@ def decode_string(data: bytes, position=0):
     # Read the first part of the schema
     strlen, read_chars = _decode_numeric_form(data, position)
     position += read_chars
-    if _read_byte(data, position) != ":":
+    if position >= len(data) or _read_byte(data, position) != ":":
         raise BencodeException("Missing colon makes it impossible to determine the size of the string.")
 
     if strlen < 0:
-        raise BencodeException(f"Bencode format does not allow numbers inferior to zero as length.")
+        raise BencodeException("Bencode format does not allow numbers inferior to zero as length.")
 
     position += 1
+    if position + strlen > len(data):
+        raise BencodeException("Bencoded string length exceeds available data.")
+
     return data[position:position + strlen], position + strlen - beginning
 
 
@@ -94,8 +107,8 @@ def encode_string(string: str):
     :param string: A valid string in its common representation
     :return: A bencoded formatted string
     """
-    value = str(len(string)) + ':' + string
-    return str.encode(value)
+    encoded = string.encode("utf-8")
+    return encode_bytes(encoded)
 
 
 def decode_list(data: bytes, position=0):
@@ -107,10 +120,10 @@ def decode_list(data: bytes, position=0):
     """
 
     if len(data) == 0:
-        raise BencodeException("Decoding empty integer is undefined behaviour")
+        raise BencodeException("Decoding empty list is undefined behaviour")
 
-    if _read_byte(data, position) != 'l':
-        raise BencodeException("Decoding integer with invalid format for lists.")
+    if position >= len(data) or _read_byte(data, position) != 'l':
+        raise BencodeException("Decoding list with invalid format for lists.")
 
     beginning = position
     position += 1  # consume the l
@@ -142,6 +155,9 @@ def decode_list(data: bytes, position=0):
             arr.append(d)
             position += read_chars
 
+        else:
+            raise BencodeException(f"Decoding list failed at position {position}. Current list so far {arr}")
+
     if position >= len(data) or _read_byte(data, position) != "e":
         raise BencodeException(f"Decoding list failed. Current list so far {arr}")
 
@@ -169,6 +185,8 @@ def encode_list(lst):
             data += encode_dictionary(obj)
         elif type(obj) is bytes:
             data += encode_bytes(obj)
+        else:
+            raise BencodeException(f"Unsupported type in list: {type(obj).__name__}")
 
     data += b'e'
     return data
@@ -178,8 +196,8 @@ def decode_dictionary(data: bytes, position=0):
     if len(data) == 0:
         raise BencodeException("Decoding empty dictionary is undefined behaviour")
 
-    if _read_byte(data, position) != 'd':
-        raise BencodeException("Decoding integer with invalid format for lists.")
+    if position >= len(data) or _read_byte(data, position) != 'd':
+        raise BencodeException("Decoding dictionary with invalid format for dictionaries.")
 
     beginning = position
     position += 1  # consume the d
@@ -192,11 +210,14 @@ def decode_dictionary(data: bytes, position=0):
         if read_byte == "e":
             break
 
-        #if not (_read_byte(data, position).isdigit()):
-        #    raise BencodeException("All keys in a dictionary must be strings")
+        if not read_byte.isdigit():
+            raise BencodeException("All keys in a dictionary must be strings")
 
         key, read_chars = decode_string(data, position)
         position += read_chars
+
+        if position >= len(data):
+            raise BencodeException(f"Decoding dictionary failed: missing value for key {key!r}")
 
         if _read_byte(data, position) == "i":
             integer, read_chars = decode_integer(data, position)
@@ -219,10 +240,10 @@ def decode_dictionary(data: bytes, position=0):
             position += read_chars
 
         else:
-            raise BencodeException(f"Decoding dictionary failed. Current list so far {dic}")
+            raise BencodeException(f"Decoding dictionary failed. Current dict so far {dic}")
 
     if position >= len(data) or _read_byte(data, position) != "e":
-        raise BencodeException(f"Decoding dictionary failed. Current list so far {dic}")
+        raise BencodeException(f"Decoding dictionary failed. Current dict so far {dic}")
 
     position += 1  # Consume last "e"
 
@@ -238,24 +259,36 @@ def encode_dictionary(dictionary):
 
     data = b"d"
 
-    for obj in dictionary:
+    sorted_keys = sorted(
+        dictionary.keys(),
+        key=lambda k: k if isinstance(k, bytes) else k.encode("utf-8"),
+    )
 
-        data += encode_string(obj)
+    for obj in sorted_keys:
 
-        if type(dictionary[obj]) is int:
-            data += encode_integer(dictionary[obj])
-        elif type(dictionary[obj]) is list:
-            data += encode_list(dictionary[obj])
-        elif type(dictionary[obj]) is str:
-            data += encode_string(dictionary[obj])
-        elif type(dictionary[obj]) is dict:
-            data += encode_dictionary(dictionary[obj])
-        elif type(dictionary[obj]) is bytes:
-            data += encode_bytes(dictionary[obj])
+        if isinstance(obj, bytes):
+            data += encode_bytes(obj)
+        elif isinstance(obj, str):
+            data += encode_string(obj)
         else:
-            raise 'yelp'
+            raise BencodeException(f"Dictionary keys must be str or bytes, got {type(obj).__name__}")
+
+        value = dictionary[obj]
+        if type(value) is int:
+            data += encode_integer(value)
+        elif type(value) is list:
+            data += encode_list(value)
+        elif type(value) is str:
+            data += encode_string(value)
+        elif type(value) is dict:
+            data += encode_dictionary(value)
+        elif type(value) is bytes:
+            data += encode_bytes(value)
+        else:
+            raise BencodeException(f"Unsupported type in dictionary: {type(value).__name__}")
     data += b'e'
     return data
+
 
 def encode_bytes(buf):
 

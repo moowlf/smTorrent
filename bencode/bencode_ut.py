@@ -55,10 +55,43 @@ class BencodeTest(unittest.TestCase):
             bencode.decode_dictionary(b"d1:keyi10e")  # Key must be a string
 
     def test_encode_decode_roundtrip(self):
-        data = {"name": "Bob", "age": 30, "info": {"files": ["file1.txt", "file2.jpg"]}}
+        data = {"name": b"Bob", "age": 30, "info": {"files": [b"file1.txt", b"file2.jpg"]}}
         encoded_data = bencode.encode_dictionary(data)
+        self.assertIsInstance(encoded_data, bytes)
         decoded_dict, _ = bencode.decode_dictionary(encoded_data)
         self.assertEqual(data, decoded_dict)
+
+    def test_encode_dictionary_sorts_keys(self):
+        data = {"z": 1, "a": 2, "m": 3}
+        self.assertEqual(bencode.encode_dictionary(data), b"d1:ai2e1:mi3e1:zi1ee")
+
+    def test_encode_utf8_string(self):
+        encoded = bencode.encode_string("café")
+        self.assertEqual(encoded, b"5:caf\xc3\xa9")
+        decoded, sz = bencode.decode_string(encoded)
+        self.assertEqual(decoded, "café".encode("utf-8"))
+        self.assertEqual(sz, len(encoded))
+
+    def test_encode_list_with_bytes(self):
+        encoded = bencode.encode_list([b"dir", b"file.bin"])
+        self.assertEqual(encoded, b"l3:dir8:file.bine")
+
+    def test_decode_invalid_integers(self):
+        for bad in (b"ie", b"i-e", b"i-0e", b"i01e", b"i-01e", b"i42"):
+            with self.assertRaises(bencode.BencodeException):
+                bencode.decode_integer(bad)
+
+    def test_decode_truncated_string(self):
+        with self.assertRaises(bencode.BencodeException):
+            bencode.decode_string(b"10:short")
+
+    def test_decode_list_invalid_element(self):
+        with self.assertRaises(bencode.BencodeException):
+            bencode.decode_list(b"lxe")
+
+    def test_decode_dictionary_missing_value(self):
+        with self.assertRaises(bencode.BencodeException):
+            bencode.decode_dictionary(b"d3:key")
 
     def test_encode_empty_string(self):
         encoded_data = bencode.encode_string("")
@@ -90,7 +123,6 @@ class BencodeTest(unittest.TestCase):
             bencode.decode_string(b"abc:data")
 
 
-# Add tests for decode_list functionality once implemented
-
 if __name__ == "__main__":
     unittest.main()
+
