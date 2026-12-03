@@ -1,10 +1,14 @@
+import socket
+
 
 def parse_peer_message(message: bytes):
-    length = message[0:4]
-    bitfield = message[4:5]
+    length = int.from_bytes(message[0:4], "big")
+    if length == 0:
+        return 0, None, b""
+    msg_id = int.from_bytes(message[4:5], "big")
     payload = message[5:]
 
-    return int.from_bytes(length, "big"), int.from_bytes(bitfield, "big"), payload
+    return length, msg_id, payload
 
 
 def parse_piece(message: bytes):
@@ -16,24 +20,49 @@ def parse_piece(message: bytes):
     return int.from_bytes(index, "big"), int.from_bytes(begin, "big"), block
 
 
-def build_peer_request(info_hash: bytes, peer_id: str):
-    return {
+def parse_have(payload: bytes) -> int:
+    return int.from_bytes(payload[0:4], "big")
+
+
+def parse_compact_peers(peers_bytes: bytes):
+    peers = []
+    for i in range(0, len(peers_bytes) - (len(peers_bytes) % 6), 6):
+        ip = socket.inet_ntoa(peers_bytes[i:i + 4])
+        port = int.from_bytes(peers_bytes[i + 4:i + 6], "big")
+        peers.append(f"{ip}:{port}")
+    return peers
+
+
+def build_peer_request(
+    info_hash: bytes,
+    peer_id: str,
+    left: int = 0,
+    uploaded: int = 0,
+    downloaded: int = 0,
+    port: int = 6881,
+    compact: int = 1,
+    event: str = "started",
+):
+    params = {
         'info_hash': info_hash,
         'peer_id': peer_id,
-        'port': 1111,
-        'uploaded': 0,
-        'downloaded': 0,
-        'left': 1000,
-        "event": "started"
+        'port': port,
+        'uploaded': uploaded,
+        'downloaded': downloaded,
+        'left': left,
+        'compact': compact,
     }
+    if event:
+        params['event'] = event
+    return params
 
 
 def build_request_piece(current_piece_id, piece_offset, size):
     data = bytearray()
-    data += (17).to_bytes(4, "big")
+    data += (13).to_bytes(4, "big")
     data += (6).to_bytes(1, "big")
     data += current_piece_id.to_bytes(4, "big")
-    data += (piece_offset).to_bytes(4, "big")
+    data += piece_offset.to_bytes(4, "big")
     data += size.to_bytes(4, "big")
     return data
 
@@ -50,16 +79,16 @@ def build_handshake(info_hash: bytes, peer_id: str):
 
 
 def build_choke():
-    return (0).to_bytes()
+    return (1).to_bytes(4, "big") + (0).to_bytes(1, "big")
 
 
 def build_unchoke():
-    return (1).to_bytes()
+    return (1).to_bytes(4, "big") + (1).to_bytes(1, "big")
 
 
 def build_interested():
-    return (4).to_bytes(4, "big") + (2).to_bytes(1, "big")
+    return (1).to_bytes(4, "big") + (2).to_bytes(1, "big")
 
 
 def build_not_interested():
-    return (3).to_bytes()
+    return (1).to_bytes(4, "big") + (3).to_bytes(1, "big")

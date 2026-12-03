@@ -9,7 +9,7 @@ class Network:
         self._uploaded = 0
 
     @staticmethod
-    def get_socket(ip_address):
+    def get_socket(ip_address, timeout=10.0):
         # Determine if the IP address is IPv4 or IPv6
         try:
             socket.inet_pton(socket.AF_INET, ip_address)
@@ -21,7 +21,10 @@ class Network:
             except socket.error:
                 raise ValueError("Invalid IP address")
 
-        return socket.socket(family, socket.SOCK_STREAM)
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        if timeout is not None:
+            sock.settimeout(timeout)
+        return sock
 
     def receive_data(self, conn):
 
@@ -30,7 +33,7 @@ class Network:
         
         size = int.from_bytes(self.data[:4], byteorder='big')
 
-        while len(self.data) < size:
+        while len(self.data) < 4 + size:
             self.data += self._recv_data(conn)
         
         message = self.data[:4 + size]
