@@ -93,6 +93,19 @@ class TestTorrentInformation(unittest.TestCase):
         self.assertEqual([f.length for f in ti.files()], [100, 250])
         self.assertEqual(ti.info_hash(), sha1(encode_dictionary(info)).digest())
 
+    def test_info_hash_uses_raw_info_slice_for_non_canonical_torrent(self):
+        # Unsorted keys inside 'info' would produce a different hash if re-encoded
+        raw_info = b"d4:name4:demo12:piece lengthi16384e6:lengthi10e6:pieces20:" + (b"Z" * 20) + b"e"
+        raw_torrent = b"d8:announce10:http://a/b4:info" + raw_info + b"e"
+
+        fd, path = tempfile.mkstemp(suffix=".torrent")
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw_torrent)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+
+        ti = TorrentInformation(path)
+        self.assertEqual(ti.info_hash(), sha1(raw_info).digest())
+
 
 if __name__ == "__main__":
     unittest.main()

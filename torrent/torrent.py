@@ -1,3 +1,4 @@
+from collections import deque
 import logging
 import threading
 import time
@@ -12,9 +13,10 @@ from torrent.network import Network
 
 
 class Torrent:
-    def __init__(self, file_data, max_peers: int = 20, output_dir: str = "."):
+    def __init__(self, file_data, max_peers: int = 20, output_dir: str = ".", pipeline_size: int = 5):
         self._metadata = file_data
         self._max_peers = max_peers
+        self._pipeline_size = max(1, pipeline_size)
 
         # Should end the download
         self._should_end = False
@@ -90,6 +92,23 @@ class Torrent:
             self._uploaded_bytes += new_up - prev_up
         return new_down, new_up
 
+    @staticmethod
+    def _apply_peer_state_message(msg_id, payload, current_state, bitfield):
+        # Update choking state or peer piece availability from non-piece protocol messages
+        if msg_id == 0:
+            return "choked"
+        if msg_id == 1:
+            return "unchoked"
+        if msg_id == 4:
+            piece_idx = connection.parse_have(payload)
+            if piece_idx < len(bitfield):
+                bitfield[piece_idx] = "1"
+        elif msg_id == 5:
+            bits = "".join(f"{byte:08b}" for byte in payload)
+            for idx, bit in enumerate(bits[: len(bitfield)]):
+                bitfield[idx] = bit
+        return current_state
+
     def _download_piece(self, own_peer_id, peer_ip, peer_port):
         piece_to_download = None
         conn = None
@@ -97,85 +116,55 @@ class Torrent:
         prev_down, prev_up = 0, 0
 
         try:
-            # Get Connection
+            # Open TCP connection to the peer
             conn = Network.get_socket(peer_ip)
             conn.connect((peer_ip, peer_port))
             logging.log(logging.INFO, f"Connected to {peer_ip}:{peer_port}")
 
-            # Send Handshake and receive
+            # Exchange and validate BitTorrent handshake
             handshake = connection.build_handshake(self._metadata.info_hash(), own_peer_id)
             network.send_data(conn, handshake)
-            _ = network.receive_data_with_length(conn, len(handshake))
+            peer_handshake = network.receive_data_with_length(conn, len(handshake))
+            connection.validate_handshake(peer_handshake, self._metadata.info_hash())
             prev_down, prev_up = self._record_stats(network, prev_down, prev_up)
-            logging.log(logging.INFO, "Handshake sent and received")
+            logging.log(logging.INFO, f"Handshake validated with {peer_ip}:{peer_port}")
 
-            # Send interested
+            # Signal interest so the peer can unchoke us
             interested = connection.build_interested()
             network.send_data(conn, interested)
             prev_down, prev_up = self._record_stats(network, prev_down, prev_up)
-            logging.log(logging.INFO, "Interested sent")
 
-            # Receive initial peer message (typically bitfield, have, or unchoke)
+            # Track peer piece availability and choke state across messages
             bitfield = ["0"] * self._pieces.total_pieces()
             current_state = "choked"
 
-            received_data = network.receive_data(conn)
-            prev_down, prev_up = self._record_stats(network, prev_down, prev_up)
-            length, msg_id, payload = connection.parse_peer_message(received_data)
-
-            if length > 0:
-                if msg_id == 5:
-                    bits = "".join(f"{byte:08b}" for byte in payload)
-                    bitfield = list(bits[: self._pieces.total_pieces()])
-                    logging.log(logging.INFO, f"Received bitfield from {peer_ip}")
-                elif msg_id == 4:
-                    piece_idx = connection.parse_have(payload)
-                    if piece_idx < len(bitfield):
-                        bitfield[piece_idx] = "1"
-                elif msg_id == 1:
-                    current_state = "unchoked"
-
-            if "1" not in bitfield:
-                logging.log(logging.INFO, f"Peer {peer_ip} has no advertised pieces. Leaving")
-                return
-
-            # Try to download pieces the peer has and we don't
+            # Keep requesting pieces this peer has until none remain or download stops
             while not self._should_end and not self._pieces.download_complete():
-                # Get a piece to download
                 piece_to_download = self._pieces.get_next_piece(bitfield)
+
+                # If the peer has not advertised a needed piece yet, read incoming messages
+                # so peers sending unchoke or have messages without an initial bitfield still work
                 if piece_to_download is None:
-                    logging.log(logging.INFO, f"No matching piece to download from {peer_ip}. Leaving")
-                    break
-
-                current_piece = b""
-                aborted = False
-
-                for block in piece_to_download.blocks:
-                    if self._should_end:
-                        aborted = True
-                        break
-
-                    piece_id = block.piece_id
-                    piece_offset = block.block_id * 2**14
-                    piece_size = block.block_size
-
-                    # Build piece request
-                    piece_req = connection.build_request_piece(piece_id, piece_offset, piece_size)
-                    data, current_state = self._download_block(
-                        network, conn, piece_req, piece_id, piece_offset, current_state, bitfield
-                    )
+                    received_data = network.receive_data(conn)
                     prev_down, prev_up = self._record_stats(network, prev_down, prev_up)
-                    if data is None:
-                        aborted = True
-                        break
-                    current_piece += data
+                    length, msg_id, payload = connection.parse_peer_message(received_data)
+                    if length > 0:
+                        current_state = self._apply_peer_state_message(
+                            msg_id, payload, current_state, bitfield
+                        )
+                    continue
 
-                if aborted:
+                current_piece, current_state = self._download_piece_blocks(
+                    network, conn, piece_to_download, current_state, bitfield
+                )
+                prev_down, prev_up = self._record_stats(network, prev_down, prev_up)
+
+                if current_piece is None:
                     self._pieces.put_back(piece_to_download)
                     piece_to_download = None
                     break
 
-                # Check if the piece is valid
+                # Verify assembled piece against its expected SHA-1 hash before persisting
                 if sha1(current_piece).hexdigest() == piece_to_download.hash.hex():
                     logging.log(logging.INFO, f"Piece {piece_to_download.piece_id} is valid. Writing it to disk")
                     self._file_manager.write(piece_to_download.offset, current_piece)
@@ -200,50 +189,56 @@ class Torrent:
                 except OSError:
                     pass
 
-    def _download_block(self, network: Network, conn, piece_req, expected_piece_id, expected_offset, current_state, bitfield):
-        requested_piece = False
+    def _download_piece_blocks(self, network: Network, conn, piece, current_state, bitfield):
+        # Queue all blocks for the piece and pipeline requests up to self._pipeline_size
+        pending_blocks = deque(piece.blocks)
+        in_flight = {}
+        received_blocks = {}
 
-        while not self._should_end:
-            if not requested_piece and current_state != "choked":
-                requested_piece = True
+        while not self._should_end and len(received_blocks) < len(piece.blocks):
+            # Fill the request pipeline whenever the peer has unchoked us
+            while current_state != "choked" and pending_blocks and len(in_flight) < self._pipeline_size:
+                block = pending_blocks.popleft()
+                piece_offset = block.block_id * 2**14
+                piece_req = connection.build_request_piece(block.piece_id, piece_offset, block.block_size)
                 network.send_data(conn, piece_req)
-                continue
+                in_flight[(block.piece_id, piece_offset)] = block
 
-            # here all the received messages are prefixed with the length of the message
-            # so, we are not passing any buffer size
             received_data = network.receive_data(conn)
             length, msg_id, payload = connection.parse_peer_message(received_data)
 
-            # Deal with the received data
+            # Ignore keep-alive messages
             if length == 0:
                 continue
 
             if msg_id == 0:
+                # Peer choked us; re-queue in-flight blocks so they are requested again after unchoke
                 current_state = "choked"
-                requested_piece = False
+                for block in reversed(list(in_flight.values())):
+                    pending_blocks.appendleft(block)
+                in_flight.clear()
 
-            elif msg_id == 1:
-                current_state = "unchoked"
-
-            elif msg_id == 4:
-                piece_idx = connection.parse_have(payload)
-                if piece_idx < len(bitfield):
-                    bitfield[piece_idx] = "1"
-
-            elif msg_id == 5:
-                bits = "".join(f"{byte:08b}" for byte in payload)
-                for idx, bit in enumerate(bits[: len(bitfield)]):
-                    bitfield[idx] = bit
+            elif msg_id in (1, 4, 5):
+                current_state = self._apply_peer_state_message(
+                    msg_id, payload, current_state, bitfield
+                )
 
             elif msg_id == 7:
-                i, b, data = connection.parse_piece(payload)
-                if i == expected_piece_id and b == expected_offset:
-                    return data, current_state
+                idx, begin, data = connection.parse_piece(payload)
+                key = (idx, begin)
+                if key in in_flight:
+                    in_flight.pop(key)
+                    received_blocks[begin] = data
 
             else:
                 logging.log(logging.DEBUG, f"Unhandled message id {msg_id} received")
 
-        return None, current_state
+        if len(received_blocks) < len(piece.blocks):
+            return None, current_state
+
+        # Reassemble blocks in offset order regardless of arrival order
+        assembled = b"".join(received_blocks[block.block_id * 2**14] for block in piece.blocks)
+        return assembled, current_state
 
     def terminate(self):
         self._should_end = True

@@ -122,6 +122,16 @@ class BencodeTest(unittest.TestCase):
         with self.assertRaises(bencode.BencodeException):
             bencode.decode_string(b"abc:data")
 
+    def test_extract_raw_dict_value_preserves_original_bytes(self):
+        # Raw dict intentionally has unsorted keys inside 'info' to verify exact byte slicing
+        raw_info = b"d4:name4:test6:lengthi42ee"
+        raw_torrent = b"d8:announce10:http://a/b4:info" + raw_info + b"e"
+        self.assertEqual(bencode.extract_raw_dict_value(raw_torrent, b"info"), raw_info)
+
+    def test_extract_raw_dict_value_missing_key(self):
+        with self.assertRaises(bencode.BencodeException):
+            bencode.extract_raw_dict_value(b"d3:foo3:bare", b"info")
+
 
 if __name__ == "__main__":
     unittest.main()

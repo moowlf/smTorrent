@@ -4,7 +4,7 @@ import dataclasses
 from hashlib import sha1
 from base64 import encodebytes
 
-from bencode import encode_dictionary, decode_dictionary
+from bencode import decode_dictionary, extract_raw_dict_value
 from parser.parser_exception import ParserException
 
 @dataclasses.dataclass
@@ -22,10 +22,13 @@ class TorrentInformation:
 
         logging.log(logging.INFO, f"Opening file {filepath}")
         with open(filepath, "rb") as f:
-            self._info = decode_dictionary(f.read())[0]
+            raw_data = f.read()
 
-        # Calculate the info_hash
-        self._info_hash = sha1(encode_dictionary(self._info["info"])).digest()
+        self._info = decode_dictionary(raw_data)[0]
+
+        # Hash the raw bencoded 'info' slice directly to preserve exact byte representation
+        raw_info = extract_raw_dict_value(raw_data, b"info")
+        self._info_hash = sha1(raw_info).digest()
 
         # Process the files in the torrent
         self._files = self._process_files()

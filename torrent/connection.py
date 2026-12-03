@@ -78,6 +78,26 @@ def build_handshake(info_hash: bytes, peer_id: str):
     return data
 
 
+def validate_handshake(data: bytes, expected_info_hash: bytes) -> bytes:
+    """
+    Validates a 68-byte BitTorrent handshake and returns the remote peer ID.
+    Raises ValueError if the protocol header or info_hash does not match.
+    """
+    if len(data) != 68:
+        raise ValueError(f"Invalid handshake length: expected 68, got {len(data)}")
+
+    pstrlen = data[0]
+    if pstrlen != 19 or data[1:20] != b"BitTorrent protocol":
+        raise ValueError("Invalid BitTorrent protocol header in handshake")
+
+    # Handshake layout: pstrlen (1) + pstr (19) + reserved (8) + info_hash (20) + peer_id (20)
+    received_info_hash = data[28:48]
+    if received_info_hash != expected_info_hash:
+        raise ValueError("Handshake info_hash mismatch")
+
+    return data[48:68]
+
+
 def build_choke():
     return (1).to_bytes(4, "big") + (0).to_bytes(1, "big")
 

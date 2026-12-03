@@ -64,6 +64,29 @@ class TestConnection(unittest.TestCase):
         params_no_event = connection.build_peer_request(info_hash, "-smtorren-0000000000", left=0, event=None)
         self.assertNotIn("event", params_no_event)
 
+    def test_validate_handshake_success(self):
+        info_hash = b"\xAA" * 20
+        peer_id = "-mockpeer-0123456789"
+        hs = bytes(connection.build_handshake(info_hash, peer_id))
+        self.assertEqual(connection.validate_handshake(hs, info_hash), peer_id.encode())
+
+    def test_validate_handshake_rejects_invalid_inputs(self):
+        info_hash = b"\xAA" * 20
+        valid_hs = bytes(connection.build_handshake(info_hash, "-mockpeer-0123456789"))
+
+        # Wrong length
+        with self.assertRaises(ValueError):
+            connection.validate_handshake(valid_hs[:-1], info_hash)
+
+        # Wrong protocol string
+        bad_proto = b"\x13NotBitTorrentProto!" + valid_hs[20:]
+        with self.assertRaises(ValueError):
+            connection.validate_handshake(bad_proto, info_hash)
+
+        # Mismatched info_hash
+        with self.assertRaises(ValueError):
+            connection.validate_handshake(valid_hs, b"\xBB" * 20)
+
 
 if __name__ == "__main__":
     unittest.main()

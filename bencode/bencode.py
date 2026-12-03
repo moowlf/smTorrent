@@ -295,3 +295,46 @@ def encode_bytes(buf):
     data = b""
     data += str.encode(str(len(buf))) + b":" + buf
     return data
+
+
+def extract_raw_dict_value(data: bytes, target_key: bytes) -> bytes:
+    """
+    Returns the exact raw bencoded byte slice for a top-level dictionary key.
+    Useful for hashing fields like 'info' without decoding and re-encoding.
+    """
+    if len(data) == 0 or _read_byte(data, 0) != "d":
+        raise BencodeException("Expected a bencoded dictionary.")
+
+    position = 1  # consume leading 'd'
+    while position < len(data):
+        read_byte = _read_byte(data, position)
+        if read_byte == "e":
+            break
+
+        if not read_byte.isdigit():
+            raise BencodeException("All keys in a dictionary must be strings")
+
+        key, key_len = decode_string(data, position)
+        position += key_len
+
+        if position >= len(data):
+            raise BencodeException(f"Missing value for key {key!r}")
+
+        val_start = position
+        val_marker = _read_byte(data, position)
+        if val_marker == "i":
+            _, val_len = decode_integer(data, position)
+        elif val_marker.isdigit():
+            _, val_len = decode_string(data, position)
+        elif val_marker == "l":
+            _, val_len = decode_list(data, position)
+        elif val_marker == "d":
+            _, val_len = decode_dictionary(data, position)
+        else:
+            raise BencodeException(f"Invalid bencode value at position {position}")
+
+        position += val_len
+        if key == target_key:
+            return data[val_start:position]
+
+    raise BencodeException(f"Key {target_key!r} not found in bencoded dictionary.")
