@@ -1,5 +1,6 @@
 import logging
 import threading
+import time
 
 from torrent.peer_manager import PeerManager
 from torrent.file_manager import FileManager
@@ -11,14 +12,17 @@ from torrent.network import Network
 
 
 class Torrent:
-    def __init__(self, file_data):
+    def __init__(self, file_data, max_peers: int = 20):
         self._metadata = file_data
+        self._max_peers = max_peers
 
         # Should end the download
         self._should_end = False
 
-        # Network data
-        self._network = Network()
+        # Aggregate transfer counters across peer threads
+        self._stats_lock = threading.Lock()
+        self._downloaded_bytes = 0
+        self._uploaded_bytes = 0
 
         # Prepare all pieces to be downloaded for this torrent
         self._pieces = PieceManager(self._metadata)
@@ -28,6 +32,9 @@ class Torrent:
 
         # Prepare tracker manager
         self._peer_manager = PeerManager(self._metadata)
+
+    def is_complete(self) -> bool:
+        return self._pieces.download_complete()
 
     def download(self, own_peer_id: str):
         # Start thread responsible for communicating with tracker
@@ -44,95 +51,135 @@ class Torrent:
         threads = []
 
         while not self._pieces.download_complete() and not self._should_end:
-            """
-            Try to retrieve a peer ip
-            """
-            peer = self._peer_manager.get_peer()
-            if peer is None:
+            threads = [t for t in threads if t.is_alive()]
+
+            if len(threads) >= self._max_peers:
+                time.sleep(0.2)
                 continue
 
-            peer_ip, peer_port = peer.split(":")
+            # Try to retrieve a peer ip
+            peer = self._peer_manager.get_peer()
+            if peer is None:
+                time.sleep(0.5)
+                continue
 
-            """
-            We have reached a valid state for download to start
-            """
-            threads.append(
-                threading.Thread(
-                    target=self._download_piece,
-                    args=(own_peer_id, peer_ip, peer_port),
-                    name=peer_ip,
-                )
+            peer_ip, peer_port = peer.rsplit(":", 1)
+
+            # Start worker thread for this peer
+            worker = threading.Thread(
+                target=self._download_piece,
+                args=(own_peer_id, peer_ip, int(peer_port)),
+                name=peer_ip,
             )
-            threads[-1].start()
-            break # TODO(DELETE AFTER TEST)
+            threads.append(worker)
+            worker.start()
 
-        [thread.join() for thread in threads]
+        for thread in threads:
+            thread.join()
+
+    def _record_stats(self, network: Network, prev_down: int, prev_up: int):
+        new_down = network.downloaded()
+        new_up = network.uploaded()
+        with self._stats_lock:
+            self._downloaded_bytes += new_down - prev_down
+            self._uploaded_bytes += new_up - prev_up
+        return new_down, new_up
 
     def _download_piece(self, own_peer_id, peer_ip, peer_port):
         piece_to_download = None
+        conn = None
+        network = Network()
+        prev_down, prev_up = 0, 0
 
         try:
             # Get Connection
             conn = Network.get_socket(peer_ip)
-            conn.connect((peer_ip, int(peer_port)))
+            conn.connect((peer_ip, peer_port))
             logging.log(logging.INFO, f"Connected to {peer_ip}:{peer_port}")
 
             # Send Handshake and receive
             handshake = connection.build_handshake(self._metadata.info_hash(), own_peer_id)
-            self._network.send_data(conn, handshake)
-            _ = self._network.receive_data_with_length(conn, len(handshake))
+            network.send_data(conn, handshake)
+            _ = network.receive_data_with_length(conn, len(handshake))
+            prev_down, prev_up = self._record_stats(network, prev_down, prev_up)
             logging.log(logging.INFO, "Handshake sent and received")
 
             # Send interested
             interested = connection.build_interested()
-            self._network.send_data(conn, interested)
+            network.send_data(conn, interested)
+            prev_down, prev_up = self._record_stats(network, prev_down, prev_up)
             logging.log(logging.INFO, "Interested sent")
 
-            # Receive bitfield
-            received_data = self._network.receive_data(conn)
-            _, bitfield, payload = connection.parse_peer_message(received_data)
-            logging.log(logging.INFO, f"Received bitfield {bitfield == 5}")
-            bitfield = list(bin(int(payload.hex(), base=16))[2:]) if bitfield == 5 else []
-            
-            if len(bitfield) == 0:
-                logging.log(logging.INFO, "Peer has no pieces. Leaving them")
-                conn.close()
+            # Receive initial peer message (typically bitfield, have, or unchoke)
+            bitfield = ["0"] * self._pieces.total_pieces()
+            current_state = "choked"
+
+            received_data = network.receive_data(conn)
+            prev_down, prev_up = self._record_stats(network, prev_down, prev_up)
+            length, msg_id, payload = connection.parse_peer_message(received_data)
+
+            if length > 0:
+                if msg_id == 5:
+                    bits = "".join(f"{byte:08b}" for byte in payload)
+                    bitfield = list(bits[: self._pieces.total_pieces()])
+                    logging.log(logging.INFO, f"Received bitfield from {peer_ip}")
+                elif msg_id == 4:
+                    piece_idx = connection.parse_have(payload)
+                    if piece_idx < len(bitfield):
+                        bitfield[piece_idx] = "1"
+                elif msg_id == 1:
+                    current_state = "unchoked"
+
+            if "1" not in bitfield:
+                logging.log(logging.INFO, f"Peer {peer_ip} has no advertised pieces. Leaving")
                 return
 
-            current_state = "chocked"
-
-            # Try to download a piece the user has and we don't
-            while True:
-
+            # Try to download pieces the peer has and we don't
+            while not self._should_end and not self._pieces.download_complete():
                 # Get a piece to download
                 piece_to_download = self._pieces.get_next_piece(bitfield)
                 if piece_to_download is None:
-                    logging.log(logging.INFO, "No piece to download. Leaving")
+                    logging.log(logging.INFO, f"No matching piece to download from {peer_ip}. Leaving")
                     break
 
                 current_piece = b""
-                # Send requests
+                aborted = False
 
                 for block in piece_to_download.blocks:
+                    if self._should_end:
+                        aborted = True
+                        break
+
                     piece_id = block.piece_id
                     piece_offset = block.block_id * 2**14
                     piece_size = block.block_size
 
                     # Build piece request
                     piece_req = connection.build_request_piece(piece_id, piece_offset, piece_size)
-                    data, current_state = self._download_block(conn, piece_req, current_state)
+                    data, current_state = self._download_block(
+                        network, conn, piece_req, piece_id, piece_offset, current_state, bitfield
+                    )
+                    prev_down, prev_up = self._record_stats(network, prev_down, prev_up)
+                    if data is None:
+                        aborted = True
+                        break
                     current_piece += data
+
+                if aborted:
+                    self._pieces.put_back(piece_to_download)
+                    piece_to_download = None
+                    break
 
                 # Check if the piece is valid
                 if sha1(current_piece).hexdigest() == piece_to_download.hash.hex():
                     logging.log(logging.INFO, f"Piece {piece_to_download.piece_id} is valid. Writing it to disk")
                     self._file_manager.write(piece_to_download.offset, current_piece)
-                    #self._pieces.mark_piece_as_downloaded(piece_to_download.piece_id)
+                    self._pieces.mark_piece_as_downloaded(piece_to_download.piece_id)
                 else:
                     logging.log(logging.ERROR, f"Piece {piece_to_download.piece_id} is invalid. Putting it back")
                     self._pieces.put_back(piece_to_download)
- 
 
+                piece_to_download = None
 
         except Exception as e:
             if piece_to_download is not None:
@@ -140,46 +187,58 @@ class Torrent:
                 self._pieces.put_back(piece_to_download)
             else:
                 logging.log(logging.ERROR, f"Error downloading piece from {peer_ip}. {e}")
+        finally:
+            self._record_stats(network, prev_down, prev_up)
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
-
-
-
-
-    def _download_block(self, conn, piece_req, current_state):
-        # Completed
+    def _download_block(self, network: Network, conn, piece_req, expected_piece_id, expected_offset, current_state, bitfield):
         requested_piece = False
 
-
-        while True:
-            if not requested_piece and current_state != "chocked":
+        while not self._should_end:
+            if not requested_piece and current_state != "choked":
                 requested_piece = True
-                self._network.send_data(conn, piece_req)
+                network.send_data(conn, piece_req)
                 continue
 
             # here all the received messages are prefixed with the length of the message
             # so, we are not passing any buffer size
-            received_data = self._network.receive_data(conn)
-            length, bitfield, payload = connection.parse_peer_message(received_data)
+            received_data = network.receive_data(conn)
+            length, msg_id, payload = connection.parse_peer_message(received_data)
 
             # Deal with the received data
             if length == 0:
                 continue
 
-            if bitfield == 0:
-                current_state = "chocked"
+            if msg_id == 0:
+                current_state = "choked"
+                requested_piece = False
 
-            elif bitfield == 1:
-                current_state = "unchocked"
+            elif msg_id == 1:
+                current_state = "unchoked"
 
-            elif bitfield == 5:
-                continue
+            elif msg_id == 4:
+                piece_idx = connection.parse_have(payload)
+                if piece_idx < len(bitfield):
+                    bitfield[piece_idx] = "1"
 
-            elif bitfield == 7:
+            elif msg_id == 5:
+                bits = "".join(f"{byte:08b}" for byte in payload)
+                for idx, bit in enumerate(bits[: len(bitfield)]):
+                    bitfield[idx] = bit
+
+            elif msg_id == 7:
                 i, b, data = connection.parse_piece(payload)
-                return data, current_state
+                if i == expected_piece_id and b == expected_offset:
+                    return data, current_state
 
             else:
-                print(f"Unknown bitfield {bitfield} received")
+                logging.log(logging.DEBUG, f"Unhandled message id {msg_id} received")
+
+        return None, current_state
 
     def terminate(self):
         self._should_end = True
@@ -187,14 +246,12 @@ class Torrent:
     def __str__(self):
         from math import trunc
 
-        downloaded_megabytes = self._network.downloaded() / 1024 / 1024
-        uploaded_megabytes = self._network.uploaded() / 1024 / 1024
+        with self._stats_lock:
+            downloaded_megabytes = self._downloaded_bytes / 1024 / 1024
+            uploaded_megabytes = self._uploaded_bytes / 1024 / 1024
 
-        percentage = (
-            100
-            * (self._pieces.total_pieces() - self._pieces.yet_to_download())
-            / self._pieces.total_pieces()
-        )
+        total = self._pieces.total_pieces()
+        percentage = 100.0 if total == 0 else (100 * (total - self._pieces.yet_to_download()) / total)
         arr = "#" * trunc(percentage)
         arr += "-" * (100 - trunc(percentage))
 

@@ -102,6 +102,7 @@ class TorrentInformation:
             for f in TorrentInformation._get("files", self._info["info"])
         ]
 
+    @staticmethod
     def _get(val: str, data, forced=False):
         if val in data:
             return data[val]

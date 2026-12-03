@@ -1,16 +1,17 @@
-
-from typing import List
+import threading
+from collections import deque
 from dataclasses import dataclass
-from queue import Queue
+from typing import List
 
 from parser.torrent_information import TorrentInformation
+
 
 @dataclass
 class BlockPiece:
     piece_id: int
     block_id: int
     block_size: int
-    data: List
+    data: bytes
     start_position: int
 
 
@@ -18,38 +19,47 @@ class BlockPiece:
 class Piece:
     piece_id: int
     offset: int
-    hash: bytearray
+    hash: bytes
     blocks: List[BlockPiece]
 
 
 class PieceManager:
 
     def __init__(self, torrent_information: TorrentInformation) -> None:
-        
+        self._lock = threading.Lock()
         self._pieces = []
-        
+        self._in_progress = set()
+        self._completed = set()
+
         # Create pieces from hashes
         for i, piece_hash in enumerate(torrent_information.pieces()):
-            self._pieces.append(Piece(piece_id=i, hash=piece_hash, blocks=[], offset=i * torrent_information.piece_length()))
+            self._pieces.append(
+                Piece(
+                    piece_id=i,
+                    hash=piece_hash,
+                    blocks=[],
+                    offset=i * torrent_information.piece_length(),
+                )
+            )
 
         # Split pieces into blocks
         self._split_pieces_into_blocks(torrent_information)
 
-        # Create Queue with pieces
-        self._download_queue = self._create_queue()
+        # Pending pieces queue
+        self._pending = deque(self._pieces)
 
-    def have_piece(self, piece_id):
-        return self._have_pieces[piece_id]
+    def have_piece(self, piece_id: int) -> bool:
+        with self._lock:
+            return piece_id in self._completed
 
     def _split_pieces_into_blocks(self, torrent_information: TorrentInformation):
         """
-        It takes the all pieces from the file and divide them into blocks of size up to 16KB
-        :return: A Queue with all the pieces and information needed to request them
+        Takes all pieces from the file and divides them into blocks of size up to 16KB.
         """
         total_file_left = torrent_information.total_length()
         current_position = 0
 
-        for id, piece in enumerate(self._pieces):
+        for piece_id, piece in enumerate(self._pieces):
             piece_size = min(torrent_information.piece_length(), total_file_left)
             total_file_left -= piece_size
 
@@ -60,30 +70,46 @@ class PieceManager:
             while blocks_size < piece_size:
                 current_block_size = min(2 ** 14, piece_size - blocks_size)
                 piece.blocks.append(
-                    BlockPiece(piece_id=id, start_position=current_position, block_id=block_id,
-                               block_size=current_block_size,
-                               data=b""))
+                    BlockPiece(
+                        piece_id=piece_id,
+                        start_position=current_position,
+                        block_id=block_id,
+                        block_size=current_block_size,
+                        data=b"",
+                    )
+                )
                 blocks_size += current_block_size
                 block_id += 1
                 current_position += current_block_size
 
-    def _create_queue(self):
-        q = Queue()
-        for piece in self._pieces:
-            q.put(piece)
-        return q
-
     def get_next_piece(self, bitfield):
-        return self._download_queue.get()
+        with self._lock:
+            for _ in range(len(self._pending)):
+                piece = self._pending.popleft()
+                if piece.piece_id < len(bitfield) and bitfield[piece.piece_id] == "1":
+                    self._in_progress.add(piece.piece_id)
+                    return piece
+                self._pending.append(piece)
+            return None
 
-    def put_back(self, piece):
-        self._download_queue.put(piece)
-    
-    def download_complete(self):
-        return self._download_queue.empty()
-    
-    def yet_to_download(self):
-        return self._download_queue.qsize()
+    def mark_piece_as_downloaded(self, piece_id: int):
+        with self._lock:
+            self._in_progress.discard(piece_id)
+            self._completed.add(piece_id)
 
-    def total_pieces(self):
+    def put_back(self, piece: Piece):
+        with self._lock:
+            if piece.piece_id in self._in_progress:
+                self._in_progress.remove(piece.piece_id)
+                self._pending.append(piece)
+
+    def download_complete(self) -> bool:
+        with self._lock:
+            return len(self._completed) == len(self._pieces)
+
+    def yet_to_download(self) -> int:
+        with self._lock:
+            return len(self._pieces) - len(self._completed)
+
+    def total_pieces(self) -> int:
         return len(self._pieces)

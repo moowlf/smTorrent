@@ -48,3 +48,5 @@ class Session:
     def is_terminated(self):
         return self._should_terminate
 
+    def is_complete(self):
+        return all(t.is_complete() for t in self._torrent_files)
