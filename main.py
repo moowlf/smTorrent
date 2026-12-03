@@ -1,6 +1,4 @@
-import os
 import sys
-import time
 import signal
 import logging
 import argparse
@@ -9,6 +7,7 @@ from parser.torrent_information import TorrentInformation
 from torrent.session import Session
 from torrent.torrent import Torrent
 from torrent.torrent_exception import TorrentException
+from ui.tui import TorrentTUI
 
 # Configure logging
 LOG_FILE = "smtorrent.log"
@@ -17,23 +16,6 @@ logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s][%(levelname)s] - %(message)s",
 )
-
-# Output the torrent information
-def output_torrent_information_to_console(current_session):
-
-    os.system("clear" if os.name == "posix" else "cls")
-
-    # ==== Torrents =====
-    cols = (120 - len(" Torrents ")) // 2
-    history = "*" * cols + " Torrents " + "*" * cols
-    history += "\n\n"
-
-    # print torrents
-    for torrent in current_session.torrents():
-        history += str(torrent) + "\n"
-    history += "\n"
-
-    print(history)
 
 
 def main():
@@ -65,13 +47,9 @@ def main():
     except (TorrentException, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
+
     current_session.download()
-
-    while not current_session.is_terminated() and not current_session.is_complete():
-        output_torrent_information_to_console(current_session)
-        time.sleep(1)
-
-    output_torrent_information_to_console(current_session)
+    TorrentTUI(current_session).run()
     current_session.wait_to_close()
 
 

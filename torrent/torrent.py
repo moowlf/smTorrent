@@ -1,15 +1,35 @@
 from collections import deque
+from dataclasses import dataclass
 import logging
 import threading
 import time
+from typing import List
 
 from torrent.peer_manager import PeerManager
 from torrent.file_manager import FileManager
-from torrent.piece_manager import PieceManager
+from torrent.piece_manager import PieceManager, PieceState
 
 from hashlib import sha1
 from torrent import connection
 from torrent.network import Network
+
+
+@dataclass
+class TorrentStats:
+    name: str
+    status: str
+    percentage: float
+    avg_speed: float
+    downloaded_bytes: int
+    uploaded_bytes: int
+    total_length: int
+    piece_length: int
+    completed_pieces: int
+    total_pieces: int
+    active_peers: int
+    files: list
+    trackers: List[str]
+    piece_states: List[PieceState]
 
 
 class Torrent:
@@ -21,10 +41,13 @@ class Torrent:
         # Should end the download
         self._should_end = False
 
-        # Aggregate transfer counters across peer threads
+        # Aggregate transfer counters, timing, and active peer count across worker threads
         self._stats_lock = threading.Lock()
         self._downloaded_bytes = 0
         self._uploaded_bytes = 0
+        self._active_peers = 0
+        self._start_time = None
+        self._end_time = None
 
         # Prepare all pieces to be downloaded for this torrent
         self._pieces = PieceManager(self._metadata)
@@ -44,13 +67,20 @@ class Torrent:
         return self._pieces.download_complete()
 
     def download(self, own_peer_id: str):
+        with self._stats_lock:
+            self._start_time = time.monotonic()
+            self._end_time = None
+
         # Start thread responsible for communicating with tracker
         self._peer_manager.start(own_peer_id)
 
         # Start threads responsible for downloading the pieces
         self._download(own_peer_id)
 
-        # End threads
+        # Record completion/stop timestamp and shut down tracker threads
+        with self._stats_lock:
+            self._end_time = time.monotonic()
+
         self._peer_manager.terminate()
         self._peer_manager.wait_to_close()
 
@@ -112,6 +142,7 @@ class Torrent:
     def _download_piece(self, own_peer_id, peer_ip, peer_port):
         piece_to_download = None
         conn = None
+        connected = False
         network = Network()
         prev_down, prev_up = 0, 0
 
@@ -119,6 +150,9 @@ class Torrent:
             # Open TCP connection to the peer
             conn = Network.get_socket(peer_ip)
             conn.connect((peer_ip, peer_port))
+            with self._stats_lock:
+                self._active_peers += 1
+                connected = True
             logging.log(logging.INFO, f"Connected to {peer_ip}:{peer_port}")
 
             # Exchange and validate BitTorrent handshake
@@ -183,6 +217,9 @@ class Torrent:
                 logging.log(logging.ERROR, f"Error downloading piece from {peer_ip}. {e}")
         finally:
             self._record_stats(network, prev_down, prev_up)
+            if connected:
+                with self._stats_lock:
+                    self._active_peers = max(0, self._active_peers - 1)
             if conn is not None:
                 try:
                     conn.close()
@@ -243,17 +280,59 @@ class Torrent:
     def terminate(self):
         self._should_end = True
 
+    def stats(self, include_pieces: bool = True) -> TorrentStats:
+        # Capture a thread-safe snapshot of download progress, speed, and optionally piece states
+        with self._stats_lock:
+            downloaded = self._downloaded_bytes
+            uploaded = self._uploaded_bytes
+            active_peers = self._active_peers
+            start_time = self._start_time
+            end_time = self._end_time
+
+        total = self._pieces.total_pieces()
+        yet_to_download = self._pieces.yet_to_download()
+        completed = total - yet_to_download
+        percentage = 100.0 if total == 0 else (100.0 * completed / total)
+
+        if start_time is None:
+            avg_speed = 0.0
+        else:
+            elapsed = (end_time if end_time is not None else time.monotonic()) - start_time
+            avg_speed = downloaded / elapsed if elapsed > 0 else 0.0
+
+        if self._pieces.download_complete():
+            status = "Complete"
+        elif self._should_end:
+            status = "Stopped"
+        else:
+            status = "Downloading"
+
+        return TorrentStats(
+            name=self._metadata.name(),
+            status=status,
+            percentage=percentage,
+            avg_speed=avg_speed,
+            downloaded_bytes=downloaded,
+            uploaded_bytes=uploaded,
+            total_length=self._metadata.total_length(),
+            piece_length=self._metadata.piece_length(),
+            completed_pieces=completed,
+            total_pieces=total,
+            active_peers=active_peers,
+            files=self._metadata.files(),
+            trackers=self._metadata.announce_urls(),
+            piece_states=self._pieces.piece_states() if include_pieces else [],
+        )
+
     def __str__(self):
         from math import trunc
 
-        with self._stats_lock:
-            downloaded_megabytes = self._downloaded_bytes / 1024 / 1024
-            uploaded_megabytes = self._uploaded_bytes / 1024 / 1024
+        snapshot = self.stats(include_pieces=False)
+        downloaded_megabytes = snapshot.downloaded_bytes / 1024 / 1024
+        uploaded_megabytes = snapshot.uploaded_bytes / 1024 / 1024
 
-        total = self._pieces.total_pieces()
-        percentage = 100.0 if total == 0 else (100 * (total - self._pieces.yet_to_download()) / total)
-        arr = "#" * trunc(percentage)
-        arr += "-" * (100 - trunc(percentage))
+        arr = "#" * trunc(snapshot.percentage)
+        arr += "-" * (100 - trunc(snapshot.percentage))
 
-        arr = f"[{arr}] {percentage:.2f}% {downloaded_megabytes:.2f}MB {uploaded_megabytes:.2f}MB"
-        return f"{self._metadata.name()} - {arr}"
+        arr = f"[{arr}] {snapshot.percentage:.2f}% {downloaded_megabytes:.2f}MB {uploaded_megabytes:.2f}MB"
+        return f"{snapshot.name} - {arr}"

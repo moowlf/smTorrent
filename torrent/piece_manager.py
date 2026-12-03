@@ -1,3 +1,4 @@
+from enum import Enum
 from hashlib import sha1
 import threading
 from collections import deque
@@ -5,6 +6,12 @@ from dataclasses import dataclass
 from typing import List
 
 from parser.torrent_information import TorrentInformation
+
+
+class PieceState(Enum):
+    UNSTARTED = 0
+    DOWNLOADING = 1
+    COMPLETED = 2
 
 
 @dataclass
@@ -129,3 +136,16 @@ class PieceManager:
 
     def total_pieces(self) -> int:
         return len(self._pieces)
+
+    def piece_states(self) -> List[PieceState]:
+        # Return a snapshot of every piece's state in index order
+        with self._lock:
+            states = []
+            for piece in self._pieces:
+                if piece.piece_id in self._completed:
+                    states.append(PieceState.COMPLETED)
+                elif piece.piece_id in self._in_progress:
+                    states.append(PieceState.DOWNLOADING)
+                else:
+                    states.append(PieceState.UNSTARTED)
+            return states
