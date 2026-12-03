@@ -3,7 +3,7 @@ import dataclasses
 from hashlib import sha1
 
 from bencode import bencode
-from torrent.TorrentException import TorrentException
+from torrent.torrent_exception import TorrentException
 
 @dataclasses.dataclass
 class FileInformation:

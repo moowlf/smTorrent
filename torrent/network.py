@@ -6,6 +6,7 @@ class Network:
     def __init__(self) -> None:
         self.data = b""
 
+    @staticmethod
     def get_socket(ip_address):
         # Determine if the IP address is IPv4 or IPv6
         try:
