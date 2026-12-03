@@ -1,5 +1,3 @@
-import random
-
 
 def parse_peer_message(message: bytes):
     length = message[0:4]
@@ -65,9 +63,3 @@ def build_interested():
 
 def build_not_interested():
     return (3).to_bytes()
-
-
-def build_request(index, begin, length):
-    req = bytearray()
-
-    req += index
