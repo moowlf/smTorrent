@@ -27,6 +27,12 @@ cd smTorrent
 python3 main.py -t <torrent_file> [-o <output_dir>]
 ```
 
+Session state is saved automatically to `~/.smtorrent/session.json` (overridable with `--state-file`). To resume previously added torrents without passing `-t`:
+
+```bash
+python3 main.py
+```
+
 To inspect a torrent file's metadata without downloading:
 
 ```bash

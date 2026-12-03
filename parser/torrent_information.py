@@ -1,4 +1,4 @@
-
+import os
 import logging
 import dataclasses
 from hashlib import sha1
@@ -20,6 +20,7 @@ class TorrentInformation:
 
     def __init__(self, filepath):
 
+        self._filepath = os.path.abspath(filepath)
         logging.log(logging.INFO, f"Opening file {filepath}")
         with open(filepath, "rb") as f:
             raw_data = f.read()
@@ -40,6 +41,9 @@ class TorrentInformation:
         # Logging the torrent information
         self_data = str(self).encode()
         logging.log(logging.INFO, f"Torrent information: {encodebytes(self_data).decode()}")
+
+    def filepath(self):
+        return self._filepath
 
     def announce_urls(self):
         trackers = [TorrentInformation._get("announce", self._info).decode()]

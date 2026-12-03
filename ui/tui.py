@@ -196,6 +196,10 @@ class TorrentTUI:
             elif key in (KEY_ENTER, 10, 13) and torrents:
                 self._view = "detail"
                 self._piece_scroll = 0
+            elif key in (ord("d"), ord("D")) and torrents and hasattr(self._session, "remove_torrent"):
+                self._session.remove_torrent(self._selected_index)
+                remaining = len(self._session.torrents())
+                self._selected_index = min(self._selected_index, max(0, remaining - 1))
         else:
             if key in (27, KEY_BACKSPACE, 127, 8, ord("b"), ord("B")):
                 self._view = "list"
@@ -246,9 +250,9 @@ class TorrentTUI:
                 self._safe_addstr(stdscr, row_y, 0, row_text, attr)
 
         footer = (
-            " ↑/↓ Select  •  Enter Details  •  q Quit "
+            " ↑/↓ Select  •  Enter Details  •  d Remove  •  q Quit "
             if self._use_unicode
-            else " Up/Down Select | Enter Details | q Quit "
+            else " Up/Down Select | Enter Details | d Remove | q Quit "
         )
         self._safe_addstr(stdscr, max_y - 1, 0, footer, self._color_attr(COLOR_HEADER))
 

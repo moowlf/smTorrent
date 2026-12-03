@@ -1,6 +1,8 @@
 from collections import deque
 from dataclasses import dataclass
 import logging
+import os
+import socket
 import threading
 import time
 from typing import List
@@ -8,6 +10,7 @@ from typing import List
 from torrent.peer_manager import PeerManager
 from torrent.file_manager import FileManager
 from torrent.piece_manager import PieceManager, PieceState
+from torrent.session_store import TorrentStateEntry
 
 from hashlib import sha1
 from torrent import connection
@@ -33,9 +36,18 @@ class TorrentStats:
 
 
 class Torrent:
-    def __init__(self, file_data, max_peers: int = 20, output_dir: str = ".", pipeline_size: int = 5):
+    def __init__(
+        self,
+        file_data,
+        max_peers: int = 20,
+        output_dir: str = ".",
+        pipeline_size: int = 5,
+        downloaded_bytes: int = 0,
+        uploaded_bytes: int = 0,
+    ):
         self._metadata = file_data
         self._max_peers = max_peers
+        self._output_dir = os.path.abspath(output_dir)
         self._pipeline_size = max(1, pipeline_size)
 
         # Should end the download
@@ -43,11 +55,15 @@ class Torrent:
 
         # Aggregate transfer counters, timing, and active peer count across worker threads
         self._stats_lock = threading.Lock()
-        self._downloaded_bytes = 0
-        self._uploaded_bytes = 0
+        self._downloaded_bytes = max(0, downloaded_bytes)
+        self._uploaded_bytes = max(0, uploaded_bytes)
         self._active_peers = 0
         self._start_time = None
         self._end_time = None
+
+        # Track open peer sockets so terminate() can unblock active reads immediately
+        self._sockets_lock = threading.Lock()
+        self._active_sockets = set()
 
         # Prepare all pieces to be downloaded for this torrent
         self._pieces = PieceManager(self._metadata)
@@ -62,6 +78,21 @@ class Torrent:
 
         # Prepare tracker manager
         self._peer_manager = PeerManager(self._metadata)
+
+    def info_hash_hex(self) -> str:
+        return self._metadata.info_hash().hex()
+
+    def to_state_entry(self) -> TorrentStateEntry:
+        with self._stats_lock:
+            downloaded = self._downloaded_bytes
+            uploaded = self._uploaded_bytes
+        return TorrentStateEntry(
+            info_hash=self.info_hash_hex(),
+            torrent_path=self._metadata.filepath(),
+            output_dir=self._output_dir,
+            downloaded_bytes=downloaded,
+            uploaded_bytes=uploaded,
+        )
 
     def is_complete(self) -> bool:
         return self._pieces.download_complete()
@@ -147,8 +178,12 @@ class Torrent:
         prev_down, prev_up = 0, 0
 
         try:
-            # Open TCP connection to the peer
+            # Open TCP connection to the peer and register socket for fast shutdown
             conn = Network.get_socket(peer_ip)
+            with self._sockets_lock:
+                if self._should_end:
+                    return
+                self._active_sockets.add(conn)
             conn.connect((peer_ip, peer_port))
             with self._stats_lock:
                 self._active_peers += 1
@@ -221,6 +256,8 @@ class Torrent:
                 with self._stats_lock:
                     self._active_peers = max(0, self._active_peers - 1)
             if conn is not None:
+                with self._sockets_lock:
+                    self._active_sockets.discard(conn)
                 try:
                     conn.close()
                 except OSError:
@@ -279,6 +316,19 @@ class Torrent:
 
     def terminate(self):
         self._should_end = True
+        self._peer_manager.terminate()
+        with self._sockets_lock:
+            sockets = list(self._active_sockets)
+            self._active_sockets.clear()
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def stats(self, include_pieces: bool = True) -> TorrentStats:
         # Capture a thread-safe snapshot of download progress, speed, and optionally piece states
