@@ -12,7 +12,7 @@ from torrent.network import Network
 
 
 class Torrent:
-    def __init__(self, file_data, max_peers: int = 20):
+    def __init__(self, file_data, max_peers: int = 20, output_dir: str = "."):
         self._metadata = file_data
         self._max_peers = max_peers
 
@@ -28,7 +28,12 @@ class Torrent:
         self._pieces = PieceManager(self._metadata)
 
         # Prepare the FileManager
-        self._file_manager = FileManager(self._metadata)
+        self._file_manager = FileManager(self._metadata, base_dir=output_dir)
+
+        # Resume any already-downloaded valid pieces
+        if self._file_manager.has_existing_files:
+            resumed = self._pieces.mark_existing_pieces(self._file_manager)
+            logging.log(logging.INFO, f"Resumed {resumed}/{self._pieces.total_pieces()} existing pieces")
 
         # Prepare tracker manager
         self._peer_manager = PeerManager(self._metadata)

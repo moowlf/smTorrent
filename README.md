@@ -5,7 +5,9 @@ SMTorrent (Small Torrent) is a simple BitTorrent client implemented in Python. I
 ## Features
 
 - Peer-to-peer file sharing using the BitTorrent protocol
-- Handles piece requests and block assembly
+- Single-file and multi-file torrent support
+- Handles piece requests, block assembly, and SHA-1 verification
+- Resumes partially downloaded files automatically
 - Minimalistic design focused on simplicity and readability
 - No external dependencies required
 
@@ -21,8 +23,20 @@ Clone the repository to your local machine:
 
 ```bash
 git clone git@github.com:moowlf/smTorrent.git
-cd smtorrent
-python3 main.py <torrent_file>
+cd smTorrent
+python3 main.py -t <torrent_file> [-o <output_dir>]
+```
+
+To inspect a torrent file's metadata without downloading:
+
+```bash
+python3 main.py -t <torrent_file> -p
+```
+
+### Running Tests
+
+```bash
+python3 -m unittest discover -v
 ```
 
 # License

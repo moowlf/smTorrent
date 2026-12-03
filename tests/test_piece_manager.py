@@ -91,6 +91,33 @@ class TestPieceManager(unittest.TestCase):
         self.assertEqual(sorted(claimed), list(range(20)))
         self.assertTrue(pm.download_complete())
 
+    def test_mark_existing_pieces_resumes_only_valid_pieces(self):
+        from hashlib import sha1
+        import tempfile
+        from parser.torrent_information import FileInformation
+        from torrent.file_manager import FileManager
+
+        p0_data = b"A" * 16384
+        p1_data = b"B" * 16384
+        meta = SimpleNamespace(
+            pieces=lambda: [sha1(p0_data).digest(), sha1(p1_data).digest()],
+            piece_length=lambda: 16384,
+            total_length=lambda: 32768,
+            files=lambda: [FileInformation(32768, "resume.bin")],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fm = FileManager(meta, base_dir=tmp)
+            fm.write(0, p0_data)  # piece 0 valid, piece 1 still zeros
+
+            pm = PieceManager(meta)
+            resumed = pm.mark_existing_pieces(fm)
+            self.assertEqual(resumed, 1)
+            self.assertTrue(pm.have_piece(0))
+            self.assertFalse(pm.have_piece(1))
+            self.assertEqual(pm.yet_to_download(), 1)
+            next_piece = pm.get_next_piece(["1", "1"])
+            self.assertEqual(next_piece.piece_id, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -65,6 +65,35 @@ class TestFileManager(unittest.TestCase):
             with open(os.path.join(tmp, "concurrent.bin"), "rb") as f:
                 self.assertEqual(f.read(), expected)
 
+    def test_read_across_files_and_preserve_existing_on_reopen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "downloads")
+            meta = SimpleNamespace(files=lambda: [
+                FileInformation(4, "a.bin"),
+                FileInformation(6, "b.bin"),
+            ])
+            fm = FileManager(meta, base_dir=out_dir)
+            self.assertFalse(fm.has_existing_files)
+            fm.write(2, b"ABCDEF")
+            self.assertEqual(fm.read(2, 6), b"ABCDEF")
+
+            # Re-initializing FileManager must preserve existing data
+            fm2 = FileManager(meta, base_dir=out_dir)
+            self.assertTrue(fm2.has_existing_files)
+            self.assertEqual(fm2.read(0, 10), b"\x00\x00ABCDEF\x00\x00")
+
+    def test_invalid_output_dir_raises_torrent_exception(self):
+        from torrent.torrent_exception import TorrentException
+
+        with tempfile.TemporaryDirectory() as tmp:
+            blocking_file = os.path.join(tmp, "not_a_dir")
+            with open(blocking_file, "wb") as f:
+                f.write(b"x")
+
+            meta = SimpleNamespace(files=lambda: [FileInformation(4, "a.bin")])
+            with self.assertRaises(TorrentException):
+                FileManager(meta, base_dir=blocking_file)
+
 
 if __name__ == "__main__":
     unittest.main()

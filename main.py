@@ -8,6 +8,7 @@ import argparse
 from parser.torrent_information import TorrentInformation
 from torrent.session import Session
 from torrent.torrent import Torrent
+from torrent.torrent_exception import TorrentException
 
 # Configure logging
 LOG_FILE = "smtorrent.log"
@@ -39,6 +40,7 @@ def main():
     # Parsing the command line arguments
     parser = argparse.ArgumentParser(prog="smTorrent", description="BitTorrent client")
     parser.add_argument("-t", "--torrent_file", help="Path to the torrent file")
+    parser.add_argument("-o", "--output", default=".", help="Directory to save downloaded files (default: current directory)")
     parser.add_argument("-p", "--parse", help="Parse the torrent file", action='store_true', default=False)
     args = parser.parse_args()
 
@@ -58,7 +60,11 @@ def main():
     # Register the signal handler
     signal.signal(signal.SIGINT, lambda signum, frame: current_session.terminate())
 
-    current_session.add_torrent(Torrent(data))
+    try:
+        current_session.add_torrent(Torrent(data, output_dir=args.output))
+    except (TorrentException, ValueError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     current_session.download()
 
     while not current_session.is_terminated() and not current_session.is_complete():

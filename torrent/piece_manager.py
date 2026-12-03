@@ -1,3 +1,4 @@
+from hashlib import sha1
 import threading
 from collections import deque
 from dataclasses import dataclass
@@ -81,6 +82,21 @@ class PieceManager:
                 blocks_size += current_block_size
                 block_id += 1
                 current_position += current_block_size
+
+    def mark_existing_pieces(self, file_manager) -> int:
+        resumed = 0
+        with self._lock:
+            remaining = deque()
+            for piece in self._pending:
+                piece_size = sum(block.block_size for block in piece.blocks)
+                data = file_manager.read(piece.offset, piece_size)
+                if len(data) == piece_size and sha1(data).digest() == piece.hash:
+                    self._completed.add(piece.piece_id)
+                    resumed += 1
+                else:
+                    remaining.append(piece)
+            self._pending = remaining
+        return resumed
 
     def get_next_piece(self, bitfield):
         with self._lock:
